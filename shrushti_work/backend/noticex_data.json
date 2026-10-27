@@ -1,0 +1,105 @@
+{
+  "notices": [
+    {
+      "id": "seed-welcome",
+      "title": "Welcome to NoticeX",
+      "description": "Welcome to your student notice hub. Upload college notices to extract deadlines and action items.",
+      "category": "General",
+      "deadline": null,
+      "analysis": {
+        "category": "General",
+        "urgency": "Medium",
+        "urgency_reason": "The notice contains an action, deadline, or important academic keyword.",
+        "detected_dates": [],
+        "deadlines": [],
+        "action_items": [
+          "Upload college notices to extract deadlines and action items."
+        ],
+        "confidence": 0.65,
+        "analysis_method": "Rule-based text analysis (demo; not an ML/LLM model)"
+      },
+      "created_at": "2026-10-25T23:33:37",
+      "updated_at": "2026-10-25T23:33:37",
+      "duplicate_match": false
+    },
+    {
+      "id": "seed-project",
+      "title": "Project Submission Reminder",
+      "description": "Students must submit their project before 27 October 2026. Please verify your final report and code before submission.",
+      "category": "Academic",
+      "deadline": "2026-10-27",
+      "analysis": {
+        "category": "Academic",
+        "urgency": "High",
+        "urgency_reason": "Urgent wording or a deadline within the next three days was detected.",
+        "detected_dates": [
+          {
+            "date": "2026-10-27",
+            "original_text": "27 October 2026",
+            "context": "Students must submit their project before 27 October 2026. Please verify your final report and code before submission.",
+            "is_deadline": true,
+            "days_remaining": 2
+          }
+        ],
+        "deadlines": [
+          {
+            "date": "2026-10-27",
+            "original_text": "27 October 2026",
+            "context": "Students must submit their project before 27 October 2026. Please verify your final report and code before submission.",
+            "is_deadline": true,
+            "days_remaining": 2
+          }
+        ],
+        "action_items": [
+          "Students must submit their project before 27 October 2026.",
+          "Please verify your final report and code before submission."
+        ],
+        "confidence": 0.97,
+        "analysis_method": "Rule-based text analysis (demo; not an ML/LLM model)"
+      },
+      "created_at": "2026-10-25T23:33:37",
+      "updated_at": "2026-10-25T23:33:37",
+      "duplicate_match": false
+    },
+    {
+      "id": "seed-event",
+      "title": "Upcoming College Event",
+      "description": "Register for the college workshop by 29 October 2026. Attend the session on time.",
+      "category": "Events",
+      "deadline": "2026-10-29",
+      "analysis": {
+        "category": "Events",
+        "urgency": "Medium",
+        "urgency_reason": "The notice contains an action, deadline, or important academic keyword.",
+        "detected_dates": [
+          {
+            "date": "2026-10-29",
+            "original_text": "29 October 2026",
+            "context": "Register for the college workshop by 29 October 2026. Attend the session on time.",
+            "is_deadline": false,
+            "days_remaining": 4
+          }
+        ],
+        "deadlines": [
+          {
+            "date": "2026-10-29",
+            "original_text": "2026-10-29",
+            "context": "Deadline selected during notice review",
+            "is_deadline": true,
+            "days_remaining": 4
+          }
+        ],
+        "action_items": [
+          "Register for the college workshop by 29 October 2026.",
+          "Attend the session on time."
+        ],
+        "confidence": 0.89,
+        "analysis_method": "Rule-based text analysis (demo; not an ML/LLM model)"
+      },
+      "created_at": "2026-10-25T23:33:37",
+      "updated_at": "2026-10-25T23:33:37",
+      "duplicate_match": false
+    }
+  ],
+  "changes": []
+}
