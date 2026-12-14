@@ -5,7 +5,6 @@ import {
   Search,
   Send,
   Paperclip,
-  Plus,
   RefreshCw,
   CheckCheck,
   FileText,
@@ -38,7 +37,6 @@ const seed = groups.map((g, i) => ({
 function App() {
   const [active, setActive] = useState(groups[0][0]);
   const [messages, setMessages] = useState(seed);
-  const [tasks, setTasks] = useState([]);
   const [text, setText] = useState("");
   const [search, setSearch] = useState("");
   const [sender, setSender] = useState("Student");
@@ -50,20 +48,15 @@ function App() {
 
   async function load() {
     try {
-      const [messageResponse, taskResponse] = await Promise.all([
-        fetch(API + "/messages"),
-        fetch(API + "/tasks")
-      ]);
+      const messageResponse = await fetch(API + "/messages");
 
-      if (!messageResponse.ok || !taskResponse.ok) {
-        throw new Error("Could not load data");
+      if (!messageResponse.ok) {
+        throw new Error("Could not load messages");
       }
 
       const loadedMessages = await messageResponse.json();
-      const loadedTasks = await taskResponse.json();
 
       setMessages(loadedMessages.length ? loadedMessages : seed);
-      setTasks(loadedTasks);
       setConnected(true);
     } catch {
       setConnected(false);
@@ -167,64 +160,6 @@ function App() {
     } finally {
       setBusy(false);
       e.target.value = "";
-    }
-  }
-
-  async function addTask() {
-    const taskName = prompt("Task name");
-
-    if (!taskName?.trim()) return;
-
-    const dueDate =
-      prompt("Deadline (YYYY-MM-DD, optional)") || null;
-
-    try {
-      const response = await fetch(API + "/tasks", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          task_name: taskName.trim(),
-          due_date: dueDate
-        })
-      });
-
-      if (!response.ok) throw new Error("Task could not be saved");
-
-      // Parse the response before updating state.
-      const newTask = await response.json();
-
-      setTasks((previous) => [newTask, ...previous]);
-      setNotice("Task added successfully.");
-    } catch {
-      setNotice("Could not save task. Is the backend running?");
-    }
-  }
-
-  async function toggle(task) {
-    try {
-      const response = await fetch(
-        `${API}/tasks/${task.id}/status`,
-        {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            status:
-              task.status === "Completed" ? "Pending" : "Completed"
-          })
-        }
-      );
-
-      if (!response.ok) throw new Error("Could not update task");
-
-      const updatedTask = await response.json();
-
-      setTasks((previous) =>
-        previous.map((item) =>
-          item.id === task.id ? updatedTask : item
-        )
-      );
-    } catch {
-      setNotice("Could not update task status.");
     }
   }
 
@@ -412,91 +347,6 @@ function App() {
         </form>
       </main>
 
-      <aside className="tasks">
-        <div className="task-head">
-          <div>
-            <small>NOTICE INTELLIGENCE</small>
-            <h2>Task tracker</h2>
-          </div>
-
-          <button onClick={addTask} title="Add task">
-            <Plus />
-          </button>
-        </div>
-
-        <p className="muted">Tasks saved in the demo backend.</p>
-
-        <div className="stats">
-          <div>
-            <b>{tasks.length}</b>
-            <small>Total</small>
-          </div>
-          <div>
-            <b>
-              {tasks.filter((task) => task.status !== "Completed").length}
-            </b>
-            <small>Pending</small>
-          </div>
-          <div>
-            <b>
-              {tasks.filter((task) => task.status === "Completed").length}
-            </b>
-            <small>Done</small>
-          </div>
-        </div>
-
-        {tasks.map((task) => (
-          <div
-            className={
-              "task " + (task.status === "Completed" ? "done" : "")
-            }
-            key={task.id}
-          >
-            <button onClick={() => toggle(task)}>
-              {task.status === "Completed" ? (
-                <CheckCheck />
-              ) : (
-                <span>○</span>
-              )}
-            </button>
-
-            <div>
-              <b>{task.task_name}</b>
-              <small>
-                {task.due_date
-                  ? "Due " + task.due_date
-                  : "No deadline set"}
-              </small>
-              <label>
-                {task.priority || "Normal"} · {task.status}
-              </label>
-            </div>
-          </div>
-        ))}
-
-        {!tasks.length && (
-          <div className="empty task-empty">
-            <FileText />
-            <b>No saved tasks yet</b>
-            <span>
-              Use + to add a task. AI extraction is a separate integration
-              step.
-            </span>
-          </div>
-        )}
-
-        <div className="integration">
-          <b>Integration status</b>
-          <p>
-            Messenger and task tracker use the demo API. AI extraction
-            and OCR need to be connected separately.
-          </p>
-        </div>
-
-        <button className="refresh-tasks" onClick={load}>
-          <RefreshCw size={14} /> Refresh data
-        </button>
-      </aside>
     </div>
   );
 }

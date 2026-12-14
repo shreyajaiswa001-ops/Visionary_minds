@@ -12,7 +12,8 @@ import os
 import uuid
 import json
 import sqlite3
-from datetime import datetime, timezone
+import re
+from datetime import datetime, timezone, date, timedelta
 from pathlib import Path
 from typing import Optional, Dict, Any, List
 from flask import Flask, request, jsonify, send_from_directory
@@ -25,6 +26,15 @@ from ai.ocr_engine import process_document
 from ai.extractor import NoticeExtractor
 from ai.matcher import NoticeMatcher
 from reminder import check_reminders, reschedule_task
+from push_service import (
+    delete_subscription,
+    get_public_key,
+    notify_new_message,
+    save_subscription,
+    send_push,
+    send_push_later,
+    subscription_count,
+)
 
 # Initialize App & Environment
 app = Flask(__name__)
@@ -414,14 +424,15 @@ def ingest_demo_message():
     if attachment_text:
         combined_text = f"{combined_text}\n\n[Circular Attachment Content]:\n{attachment_text}".strip()
 
-    # Save to messages table
+    # Save to messages table (storing combined text so student UI sees circular content)
+    stored_message = combined_text if attachment_text else text
     with get_db() as conn:
         cur = conn.execute("""
             INSERT INTO messages (group_name, message, received_time, source, source_message_id, sender_name, sender_role, has_attachment, attachment_name, attachment_url)
             VALUES (?, ?, ?, 'demo_messenger', ?, ?, ?, ?, ?, ?)
         """, (
             group_name,
-            text,
+            stored_message,
             now_str(),
             source_message_id or str(uuid.uuid4()),
             sender_name,
@@ -445,6 +456,19 @@ def ingest_demo_message():
         attachment_url=attachment_url
     )
 
+    # Notify subscribed NoticeX tabs/devices that a new demo message was ingested.
+    # This is intentionally non-blocking and must never break the ingestion flow.
+    try:
+        notify_new_message(
+            group_name=group_name,
+            sender_name=sender_name,
+            text=stored_message,
+            message_id=message_id,
+            attachment_name=attachment_name or "",
+        )
+    except Exception as exc:
+        print(f"[NoticeX Push] Could not queue new-message notification: {exc}")
+
     return jsonify({
         "status": "success",
         "action": pipeline_result.get("action"),
@@ -452,6 +476,69 @@ def ingest_demo_message():
         "detail": pipeline_result.get("detail"),
         "pipeline": pipeline_result,
     }), 201
+
+
+@app.get("/api/push/public-key")
+def push_public_key():
+    """Return the VAPID public key used by the NoticeX frontend."""
+    try:
+        return jsonify({"publicKey": get_public_key()})
+    except Exception as exc:
+        return jsonify({"error": f"Push notifications are unavailable: {exc}"}), 503
+
+
+@app.post("/api/push/subscribe")
+def push_subscribe():
+    """Store or refresh a browser push subscription."""
+    payload = request.get_json(silent=True) or {}
+    subscription = payload.get("subscription") or payload
+    try:
+        save_subscription(subscription)
+        return jsonify({
+            "status": "success",
+            "subscriptions": subscription_count(),
+        }), 201
+    except Exception as exc:
+        return jsonify({"error": str(exc)}), 400
+
+
+@app.post("/api/push/unsubscribe")
+def push_unsubscribe():
+    """Remove a browser push subscription."""
+    payload = request.get_json(silent=True) or {}
+    subscription = payload.get("subscription") or {}
+    endpoint = payload.get("endpoint") or subscription.get("endpoint")
+    if not endpoint:
+        return jsonify({"error": "endpoint is required."}), 400
+    delete_subscription(endpoint)
+    return jsonify({
+        "status": "success",
+        "subscriptions": subscription_count(),
+    })
+
+
+@app.post("/api/push/test")
+def push_test():
+    """
+    Send a test background notification. Add ?delay=10 to schedule it and
+    close the NoticeX tab before the push arrives.
+    """
+    payload = request.get_json(silent=True) or {}
+    title = str(payload.get("title") or "NoticeX test notification")
+    body = str(payload.get("body") or "Background notifications are working.")
+    delay = max(0, min(request.args.get("delay", 0, type=int) or 0, 60))
+    tag = f"noticex-test-{uuid.uuid4().hex}"
+
+    if delay:
+        send_push_later(delay, title=title, body=body, url="/", tag=tag)
+        return jsonify({
+            "status": "scheduled",
+            "delay": delay,
+            "subscriptions": subscription_count(),
+        }), 202
+
+    result = send_push(title=title, body=body, url="/", tag=tag)
+    return jsonify({"status": "sent", **result})
 
 
 def process_notice_pipeline(
@@ -702,6 +789,687 @@ def get_reminders_list():
             ORDER BY r.id DESC LIMIT 50
         """).fetchall()
     return jsonify([dict(r) for r in rows])
+
+
+# =======================================================
+# Srushti Frontend Bridge APIs
+# These endpoints adapt the main SQLite/AI backend to
+# match the API contract that Srushti's React frontend expects.
+# =======================================================
+
+# ---- Helper: Srushti-compatible notice analysis (rule-based, no AI import needed) ----
+
+_CATEGORIES = ['Academic', 'Events', 'General', 'Examination', 'Placements', 'Scholarships']
+_DATE_PATTERNS = [
+    r'\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b',
+    r'\b\d{1,2}(?:st|nd|rd|th)?\s+(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+\d{4}\b',
+    r'\b(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+\d{1,2}(?:st|nd|rd|th)?,?\s+\d{4}\b'
+]
+_MONTHS = {m.lower(): i for i, m in enumerate(['January','February','March','April','May','June','July','August','September','October','November','December'], 1)}
+
+
+def _parse_date_str(raw):
+    raw = raw.strip().replace(',', '')
+    raw = re.sub(r'(\d+)(?:st|nd|rd|th)\b', r'\1', raw, flags=re.I)
+    for fmt in ('%d/%m/%Y', '%d-%m-%Y', '%m/%d/%Y', '%m-%d-%Y', '%d/%m/%y', '%d-%m-%y',
+                '%d %B %Y', '%d %b %Y', '%B %d %Y', '%b %d %Y'):
+        try:
+            return datetime.strptime(raw, fmt).date()
+        except ValueError:
+            pass
+    return None
+
+
+def _extract_dates_frontend(text):
+    """Extract dates from notice text for the frontend (Srushti-compatible format)."""
+    found = []
+    seen = set()
+    deadline_words = ('deadline', 'due', 'submit by', 'submission', 'last date',
+                      'register by', 'before', 'on or before', 'no later than', 'till', 'until')
+    for pattern in _DATE_PATTERNS:
+        for match in re.finditer(pattern, text or '', flags=re.IGNORECASE):
+            raw = match.group(0)
+            parsed = _parse_date_str(raw)
+            if not parsed:
+                cleaned = re.sub(r'\s+', ' ', raw.replace(',', ' ')).strip()
+                parsed = _parse_date_str(cleaned)
+            if not parsed:
+                continue
+            iso = parsed.isoformat()
+            if iso in seen:
+                continue
+            seen.add(iso)
+            start = max(0, match.start() - 100)
+            end = min(len(text), match.end() + 100)
+            context = (text or '')[start:end].strip()
+            is_deadline = any(word in context.lower() for word in deadline_words)
+            found.append({
+                'date': iso,
+                'original_text': raw,
+                'context': context,
+                'is_deadline': is_deadline,
+                'days_remaining': (parsed - date.today()).days
+            })
+    found.sort(key=lambda item: item['date'])
+    return found
+
+
+def _suggest_category(text):
+    lower = (text or '').lower()
+    mapping = {
+        'Examination': ['exam', 'examination', 'hall ticket', 'timetable', 'semester', 'result', 'assessment'],
+        'Placements': ['placement', 'campus drive', 'recruitment', 'job', 'company', 'interview', 'aptitude test'],
+        'Scholarships': ['scholarship', 'financial aid', 'fellowship', 'stipend'],
+        'Events': ['event', 'workshop', 'seminar', 'guest lecture', 'competition', 'fest', 'webinar', 'register'],
+        'Academic': ['assignment', 'project', 'submit', 'submission', 'practical', 'lab', 'course', 'attendance', 'academic']
+    }
+    for category, keywords in mapping.items():
+        if any(word in lower for word in keywords):
+            return category
+    return 'General'
+
+
+def _extract_action_items(text):
+    actions = []
+    action_words = ('submit', 'complete', 'register', 'attend', 'bring', 'upload', 'download',
+                    'verify', 'contact', 'pay', 'apply', 'prepare', 'report', 'visit', 'collect',
+                    'fill', 'check', 'join')
+    for sentence in re.split(r'(?<=[.!?])\s+|\n+', text or ''):
+        sentence = re.sub(r'\s+', ' ', sentence).strip(' -•\t')
+        if len(sentence) >= 12 and any(word in sentence.lower() for word in action_words):
+            if sentence not in actions:
+                actions.append(sentence[:350])
+        if len(actions) >= 10:
+            break
+    return actions
+
+
+def _analyze_notice_text(text):
+    """Run rule-based notice analysis — compatible with Srushti's frontend response shape."""
+    text = str(text or '').strip()
+    detected_dates = _extract_dates_frontend(text)
+    deadlines = [item for item in detected_dates if item['is_deadline']]
+    actions = _extract_action_items(text)
+    lower = text.lower()
+    urgent_words = ['urgent', 'immediately', 'asap', 'final warning', 'mandatory', 'last date', 'deadline']
+    near_deadline = any(0 <= item['days_remaining'] <= 3 for item in deadlines)
+    if any(word in lower for word in urgent_words) or near_deadline:
+        urgency, reason = 'High', 'Urgent wording or a deadline within the next three days was detected.'
+    elif deadlines or actions:
+        urgency, reason = 'Medium', 'The notice contains an action, deadline, or important academic keyword.'
+    else:
+        urgency, reason = 'Low', 'No urgent wording or clear near-term deadline was detected.'
+    confidence = 0.55
+    if len(text) > 80:
+        confidence += 0.08
+    if detected_dates:
+        confidence += 0.12
+    if actions:
+        confidence += 0.10
+    if any(word in lower for word in urgent_words):
+        confidence += 0.08
+    return {
+        'category': _suggest_category(text),
+        'urgency': urgency,
+        'urgency_reason': reason,
+        'detected_dates': detected_dates,
+        'deadlines': deadlines,
+        'action_items': actions,
+        'confidence': round(min(confidence, 0.95), 2),
+        'analysis_method': 'NoticeX AI + Rule-based text analysis'
+    }
+
+
+def _notice_normalize(value):
+    return re.sub(r'[^a-z0-9]+', ' ', str(value or '').lower()).strip()
+
+
+def _title_similarity(a, b):
+    from difflib import SequenceMatcher
+    a_norm, b_norm = _notice_normalize(a), _notice_normalize(b)
+    if not a_norm or not b_norm:
+        return 0.0
+    return SequenceMatcher(None, a_norm, b_norm).ratio()
+
+
+def _deadlines_for_notice(notice):
+    analysis = notice.get('analysis') or {}
+    values = set()
+    for item in analysis.get('deadlines', []) or []:
+        if item.get('date'):
+            values.add(item['date'])
+    if notice.get('deadline'):
+        values.add(str(notice['deadline'])[:10])
+    return values
+
+
+def _find_related_notice(notices_list, title, description):
+    combined = _notice_normalize(title + ' ' + description[:180])
+    best, best_score = None, 0.0
+    for notice in notices_list:
+        score = _title_similarity(title, notice.get('title', ''))
+        existing = _notice_normalize(notice.get('title', '') + ' ' + str(notice.get('description', ''))[:180])
+        words_a, words_b = set(combined.split()), set(existing.split())
+        overlap = len(words_a & words_b) / max(1, len(words_a | words_b))
+        score = max(score, overlap)
+        if score > best_score:
+            best, best_score = notice, score
+    return best if best_score >= 0.62 else None
+
+
+# ---------- Notices Storage (in SQLite, a "notices" table) ----------
+
+def _ensure_notices_table():
+    """Create a notices table in the existing SQLite DB if it doesn't exist."""
+    with get_db() as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS notices (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                description TEXT,
+                category TEXT DEFAULT 'General',
+                deadline TEXT,
+                analysis TEXT,
+                created_at TEXT,
+                updated_at TEXT,
+                duplicate_match INTEGER DEFAULT 0,
+                related_notice_id TEXT
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS notice_changes (
+                id TEXT PRIMARY KEY,
+                notice_id TEXT,
+                title TEXT,
+                type TEXT,
+                change_type TEXT,
+                old_value TEXT,
+                new_value TEXT,
+                details TEXT,
+                created_at TEXT
+            )
+        """)
+        conn.commit()
+
+
+# Run once on startup
+_ensure_notices_table()
+
+
+def _db_notices_list():
+    with get_db() as conn:
+        notice_rows = conn.execute("SELECT * FROM notices ORDER BY created_at DESC").fetchall()
+        # Also include messages that arrived from the demo messenger or API!
+        msg_rows = conn.execute("""
+            SELECT m.*, t.task_name, t.due_date, t.priority as task_priority, t.category as task_category, t.location
+            FROM messages m
+            LEFT JOIN tasks t ON t.message_id = m.id
+            ORDER BY m.id DESC
+        """).fetchall()
+
+    result = []
+    seen_titles = set()
+
+    for r in notice_rows:
+        d = dict(r)
+        d['analysis'] = json.loads(d['analysis']) if d.get('analysis') else {}
+        d['duplicate_match'] = bool(d.get('duplicate_match'))
+        result.append(d)
+        seen_titles.add(_notice_normalize(d.get('title', '')))
+
+    for m in msg_rows:
+        msg_dict = dict(m)
+        text = msg_dict.get('message', '')
+        created = msg_dict.get('received_time') or now_str()
+        category = msg_dict.get('task_category') or _suggest_category(text)
+        deadline = msg_dict.get('due_date')
+        location = msg_dict.get('location')
+
+        # If this message was matched to update an existing task or didn't directly spawn a task,
+        # extract date & location from its text/OCR content so the notice hub shows full details!
+        if not deadline:
+            dates = _extract_dates_frontend(text)
+            if dates:
+                deadline = dates[0]['date']
+        if not location:
+            loc_match = re.search(r'(?:venue|location|room|hall|lab|auditorium|teams|zoom)[\s:]+([A-Za-z0-9\s\(\)]+?)(?:\.|\n|$)', text, re.I)
+            if loc_match:
+                location = loc_match.group(1).strip()[:40]
+
+        title = msg_dict.get('task_name')
+        if not title:
+            # Generate a meaningful title from group and text content
+            if 'keynote' in text.lower():
+                title = "Keynote Session & Seminar"
+            elif 'placement' in text.lower() or 'internship' in text.lower():
+                title = "Placement & Internship Drive"
+            elif 'scholarship' in text.lower():
+                title = "Scholarship Document Submission"
+            elif 'exam' in text.lower():
+                title = "Examination Circular"
+            else:
+                title = f"Notice: {msg_dict.get('group_name', 'Campus Update')}"
+
+        norm = _notice_normalize(title + str(msg_dict.get('id')))
+        if norm in seen_titles:
+            continue
+        seen_titles.add(norm)
+
+        if deadline and len(deadline) > 10:
+            deadline = deadline[:10]
+
+        analysis = _analyze_notice_text(text)
+        analysis['category'] = category
+
+        # Construct clear student-friendly description with full details
+        desc_parts = [text]
+        if deadline:
+            desc_parts.append(f"📅 Deadline / Event Date: {deadline}")
+        if location:
+            desc_parts.append(f"📍 Venue / Location: {location}")
+        if msg_dict.get('group_name'):
+            desc_parts.append(f"👥 Source: {msg_dict.get('group_name')} ({msg_dict.get('sender_name', 'Teacher')})")
+        full_description = "\n\n".join(desc_parts)
+
+        result.append({
+            'id': f"msg-notice-{msg_dict['id']}",
+            'title': title,
+            'description': full_description,
+            'category': category,
+            'deadline': deadline,
+            'location': location,
+            'analysis': analysis,
+            'created_at': created,
+            'updated_at': created,
+            'duplicate_match': False,
+            'source_group': msg_dict.get('group_name'),
+            'sender_name': msg_dict.get('sender_name')
+        })
+
+    return result
+
+
+def _db_changes_list():
+    with get_db() as conn:
+        rows = conn.execute("SELECT * FROM notice_changes ORDER BY created_at DESC LIMIT 200").fetchall()
+        # Also include task_history changes so deadline updates show up in Srushti's UI!
+        hist_rows = conn.execute("""
+            SELECT h.*, t.task_name
+            FROM task_history h
+            JOIN tasks t ON h.task_id = t.id
+            WHERE h.field_name IN ('due_date', 'task_created', 'created') OR h.change_reason LIKE '%deadline%' OR h.change_reason LIKE '%extend%'
+            ORDER BY h.id DESC LIMIT 100
+        """).fetchall()
+
+    result = []
+    for r in rows:
+        d = dict(r)
+        for field in ('old_value', 'new_value'):
+            try:
+                d[field] = json.loads(d[field]) if d.get(field) else d.get(field)
+            except Exception:
+                pass
+        result.append(d)
+
+    for h in hist_rows:
+        hd = dict(h)
+        old_val = [hd['old_value']] if hd.get('old_value') else []
+        new_val = [hd['new_value']] if hd.get('new_value') else []
+        result.append({
+            'id': f"hist-{hd['id']}",
+            'notice_id': str(hd['task_id']),
+            'notice_title': hd.get('task_name') or 'Task deadline update',
+            'title': hd.get('task_name') or 'Task deadline update',
+            'change_type': 'deadline_changed',
+            'type': 'deadline_changed',
+            'old_deadlines': old_val,
+            'new_deadlines': new_val,
+            'message': hd.get('change_reason') or 'Deadline updated via NoticeX AI',
+            'detected_at': hd.get('changed_at') or now_str(),
+            'created_at': hd.get('changed_at') or now_str()
+        })
+
+    return result
+
+
+def _db_add_notice(notice):
+    with get_db() as conn:
+        conn.execute("""
+            INSERT INTO notices (id, title, description, category, deadline, analysis, created_at, updated_at, duplicate_match, related_notice_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            notice['id'], notice['title'], notice.get('description', ''),
+            notice.get('category', 'General'), notice.get('deadline'),
+            json.dumps(notice.get('analysis', {})),
+            notice.get('created_at'), notice.get('updated_at'),
+            1 if notice.get('duplicate_match') else 0,
+            notice.get('related_notice_id')
+        ))
+        conn.commit()
+
+
+def _db_update_notice(notice):
+    with get_db() as conn:
+        conn.execute("""
+            UPDATE notices SET title=?, description=?, category=?, deadline=?, analysis=?, updated_at=?, duplicate_match=?, related_notice_id=?
+            WHERE id=?
+        """, (
+            notice['title'], notice.get('description', ''),
+            notice.get('category', 'General'), notice.get('deadline'),
+            json.dumps(notice.get('analysis', {})),
+            notice.get('updated_at'),
+            1 if notice.get('duplicate_match') else 0,
+            notice.get('related_notice_id'),
+            notice['id']
+        ))
+        conn.commit()
+
+
+def _db_add_change(notice_id, title, change_type, old_value, new_value, details):
+    change_id = str(uuid.uuid4())
+    created = datetime.now().isoformat(timespec='seconds')
+    with get_db() as conn:
+        conn.execute("""
+            INSERT INTO notice_changes (id, notice_id, title, type, change_type, old_value, new_value, details, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            change_id, notice_id, title,
+            change_type, change_type,
+            json.dumps(sorted(old_value)) if isinstance(old_value, (list, set)) else json.dumps(old_value),
+            json.dumps(sorted(new_value)) if isinstance(new_value, (list, set)) else json.dumps(new_value),
+            details, created
+        ))
+        conn.commit()
+    return {
+        'id': change_id, 'notice_id': notice_id, 'title': title,
+        'type': change_type, 'change_type': change_type,
+        'old_value': sorted(old_value) if isinstance(old_value, (list, set)) else old_value,
+        'new_value': sorted(new_value) if isinstance(new_value, (list, set)) else new_value,
+        'details': details, 'created_at': created
+    }
+
+
+# ---------- Srushti Frontend Endpoints ----------
+
+@app.get('/api/categories')
+def bridge_get_categories():
+    """Return available notice categories (Srushti frontend)."""
+    return jsonify({'categories': _CATEGORIES})
+
+
+@app.get('/api/notices')
+def bridge_get_notices():
+    """Return all saved notices (Srushti frontend)."""
+    notices = _db_notices_list()
+    return jsonify({'notices': notices})
+
+
+@app.get('/api/notice-changes')
+def bridge_get_notice_changes():
+    """Return detected notice change history (Srushti frontend)."""
+    changes = _db_changes_list()
+    return jsonify({'changes': changes})
+
+
+@app.post('/api/analyze-notice')
+def bridge_analyze_notice():
+    """
+    Analyze notice text using the AI extractor and return Srushti-compatible result.
+    """
+    payload = request.get_json(silent=True) or {}
+    text = str(payload.get('text') or payload.get('description') or '').strip()
+    if not text:
+        return jsonify({'error': 'Please provide notice text to analyze.'}), 400
+
+    # Use main AI extractor for richer analysis
+    try:
+        ai_extracted = extractor.extract(text)
+    except Exception:
+        ai_extracted = {}
+
+    # Merge with rule-based analysis for frontend-compatible shape
+    analysis = _analyze_notice_text(text)
+
+    # Overlay AI extraction results where available
+    if ai_extracted.get('category') and ai_extracted['category'] in _CATEGORIES:
+        analysis['category'] = ai_extracted['category']
+    if ai_extracted.get('due_date'):
+        deadline_date = ai_extracted['due_date'][:10]
+        try:
+            parsed_dl = date.fromisoformat(deadline_date)
+            ai_deadline_item = {
+                'date': deadline_date,
+                'original_text': ai_extracted['due_date'],
+                'context': text[:150],
+                'is_deadline': True,
+                'days_remaining': (parsed_dl - date.today()).days
+            }
+            if not any(d['date'] == deadline_date for d in analysis['deadlines']):
+                analysis['deadlines'].insert(0, ai_deadline_item)
+                analysis['detected_dates'].insert(0, ai_deadline_item)
+        except Exception:
+            pass
+    if ai_extracted.get('action_items'):
+        for item in ai_extracted['action_items']:
+            if item and item not in analysis['action_items']:
+                analysis['action_items'].insert(0, item)
+
+    title = str(payload.get('title') or '').strip()
+    related = None
+    potential_changes = []
+    if title:
+        notices_list = _db_notices_list()
+        related = _find_related_notice(notices_list, title, text)
+        if related:
+            old_deadlines = _deadlines_for_notice(related)
+            new_deadlines = {d['date'] for d in analysis['deadlines']}
+            if old_deadlines != new_deadlines and (old_deadlines or new_deadlines):
+                potential_changes.append({
+                    'type': 'deadline_changed',
+                    'old_value': sorted(old_deadlines),
+                    'new_value': sorted(new_deadlines),
+                    'details': 'A possible deadline change was detected. Confirm against the original notice.'
+                })
+
+    return jsonify({
+        **analysis,
+        'analysis': analysis,
+        'related_notice_id': related.get('id') if related else None,
+        'potential_changes': potential_changes
+    })
+
+
+@app.post('/api/upload-pdf')
+def bridge_upload_pdf():
+    """
+    Upload a PDF notice — uses the main AI OCR pipeline, returns Srushti-compatible response.
+    """
+    uploaded = request.files.get('file')
+    if not uploaded:
+        return jsonify({'error': 'Choose a PDF file first.'}), 400
+    if not uploaded.filename.lower().endswith('.pdf'):
+        return jsonify({'error': 'Only PDF files are supported.'}), 400
+
+    # Save to uploads folder and use the main AI OCR engine
+    original_name = secure_filename(uploaded.filename)
+    saved_name = f"{uuid.uuid4()}.pdf"
+    file_path = UPLOAD_FOLDER / saved_name
+    uploaded.save(str(file_path))
+
+    try:
+        doc_res = process_document(str(file_path))
+        extracted_text = doc_res.get('text', '').strip()
+        page_count = doc_res.get('page_count', 1)
+    except Exception as exc:
+        return jsonify({'error': f'Could not read this PDF: {str(exc)}'}), 400
+
+    if not extracted_text:
+        return jsonify({'error': 'No readable text found in this PDF.'}), 422
+
+    # Save to documents table
+    with get_db() as conn:
+        conn.execute("""
+            INSERT INTO documents (original_filename, saved_filename, file_path, extracted_text, page_count, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+        """, (original_name, saved_name, str(file_path), extracted_text, page_count, now_str()))
+        conn.commit()
+
+    analysis = _analyze_notice_text(extracted_text)
+    # Enrich with AI extractor
+    try:
+        ai_extracted = extractor.extract(extracted_text)
+        if ai_extracted.get('category') and ai_extracted['category'] in _CATEGORIES:
+            analysis['category'] = ai_extracted['category']
+        if ai_extracted.get('due_date'):
+            deadline_date = ai_extracted['due_date'][:10]
+            try:
+                parsed_dl = date.fromisoformat(deadline_date)
+                ai_deadline_item = {
+                    'date': deadline_date,
+                    'original_text': ai_extracted['due_date'],
+                    'context': extracted_text[:150],
+                    'is_deadline': True,
+                    'days_remaining': (parsed_dl - date.today()).days
+                }
+                if not any(d['date'] == deadline_date for d in analysis['deadlines']):
+                    analysis['deadlines'].insert(0, ai_deadline_item)
+                    analysis['detected_dates'].insert(0, ai_deadline_item)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+    stem = Path(original_name).stem.replace('_', ' ').replace('-', ' ').strip()
+    title = stem or 'Uploaded Notice'
+
+    return jsonify({
+        'text': extracted_text,
+        'extracted_text': extracted_text,
+        'title': title,
+        'page_count': page_count,
+        'analysis': analysis,
+        **analysis
+    })
+
+
+@app.post('/api/notices')
+def bridge_create_notice():
+    """
+    Save a notice (from Srushti's frontend). Detects duplicates and deadline changes.
+    Also runs the AI pipeline to create a task if actionable.
+    """
+    payload = request.get_json(silent=True) or {}
+    title = str(payload.get('title') or '').strip()
+    description = str(payload.get('description') or payload.get('text') or '').strip()
+    category = str(payload.get('category') or '').strip()
+    deadline_raw = payload.get('deadline') or None
+
+    if not title:
+        return jsonify({'error': 'Notice title is required.'}), 400
+    if not description:
+        return jsonify({'error': 'Notice description is required.'}), 400
+    if category not in _CATEGORIES:
+        category = _suggest_category(title + ' ' + description)
+
+    analysis = _analyze_notice_text(description)
+    analysis['category'] = category
+
+    deadline = None
+    if deadline_raw:
+        try:
+            deadline = date.fromisoformat(str(deadline_raw)[:10]).isoformat()
+            deadline_item = {
+                'date': deadline,
+                'original_text': 'Selected deadline',
+                'context': description[:250],
+                'is_deadline': True,
+                'days_remaining': (date.fromisoformat(deadline) - date.today()).days
+            }
+            analysis['deadlines'] = [item for item in analysis.get('deadlines', []) if item.get('date') != deadline]
+            analysis['deadlines'].insert(0, deadline_item)
+            analysis['detected_dates'] = [item for item in analysis.get('detected_dates', []) if item.get('date') != deadline]
+            analysis['detected_dates'].insert(0, deadline_item)
+        except ValueError:
+            return jsonify({'error': 'Deadline must be a valid date in YYYY-MM-DD format.'}), 400
+
+    notices_list = _db_notices_list()
+    norm_title = _notice_normalize(title)
+    norm_description = _notice_normalize(description)
+
+    # Exact duplicate check
+    for existing in notices_list:
+        same_title = _notice_normalize(existing.get('title', '')) == norm_title
+        same_text = _notice_normalize(existing.get('description', '')) == norm_description
+        if same_title and same_text:
+            existing['duplicate_match'] = True
+            return jsonify({
+                'notice': existing,
+                'duplicate_match': True,
+                'message': 'This notice is already saved.',
+                'changes': []
+            })
+
+    related = _find_related_notice(notices_list, title, description)
+    changes = []
+    if related:
+        old_deadlines = _deadlines_for_notice(related)
+        new_deadlines = _deadlines_for_notice({'deadline': deadline, 'analysis': analysis})
+        if old_deadlines != new_deadlines and (old_deadlines or new_deadlines):
+            change = _db_add_change(
+                related.get('id'), related.get('title', title),
+                'deadline_changed', old_deadlines, new_deadlines,
+                'A related notice has a different deadline. Review the source notice to confirm the change.'
+            )
+            changes.append(change)
+        old_actions = set(_notice_normalize(x) for x in (related.get('analysis') or {}).get('action_items', []))
+        new_actions = set(_notice_normalize(x) for x in analysis.get('action_items', []))
+        if old_actions != new_actions and (old_actions or new_actions):
+            change = _db_add_change(
+                related.get('id'), related.get('title', title),
+                'instructions_updated', sorted(old_actions), sorted(new_actions),
+                'Instructions or action items differ from a previously saved related notice.'
+            )
+            changes.append(change)
+
+    created = datetime.now().isoformat(timespec='seconds')
+    notice = {
+        'id': str(uuid.uuid4()),
+        'title': title,
+        'description': description,
+        'category': category,
+        'deadline': deadline,
+        'analysis': analysis,
+        'created_at': created,
+        'updated_at': created,
+        'duplicate_match': False,
+        'related_notice_id': related.get('id') if related else None
+    }
+    _db_add_notice(notice)
+
+    # Also trigger the AI pipeline to extract tasks from this notice
+    try:
+        pipeline_text = description
+        process_notice_pipeline(
+            raw_text=pipeline_text,
+            source_id=f"notice-{notice['id']}",
+            source_title=title,
+            sender_role="teacher",
+            received_time=created
+        )
+    except Exception as exc:
+        print(f"[NoticeX] AI pipeline on notice save failed (non-critical): {exc}")
+
+    return jsonify({
+        'notice': notice,
+        'duplicate_match': False,
+        'changes': changes,
+        'message': 'Notice saved successfully.'
+    }), 201
+
+
+@app.errorhandler(413)
+def file_too_large(_error):
+    return jsonify({'error': 'File is too large. Maximum upload size is 10 MB.'}), 413
 
 
 if __name__ == "__main__":

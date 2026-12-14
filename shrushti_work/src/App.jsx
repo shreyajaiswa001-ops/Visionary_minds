@@ -46,6 +46,173 @@ function getPriorityLabel(score) {
   return 'General update';
 }
 
+const REMINDER_PREFIX = 'noticex_reminder_';
+const REMINDER_WINDOWS = [
+  { id: '30m', ms: 30 * 60 * 1000, label: 'is due in less than 30 minutes' },
+  { id: '2h', ms: 2 * 60 * 60 * 1000, label: 'is due within 2 hours' },
+  { id: '24h', ms: 24 * 60 * 60 * 1000, label: 'is due within 24 hours' },
+];
+
+function toLocalDateKey(date) {
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+}
+
+function getTaskDeadline(task) {
+  if (!task?.deadline) return null;
+  const raw = task.deadlineAt || `${task.deadline}T23:59:59`;
+  const deadline = new Date(raw);
+  return Number.isNaN(deadline.getTime()) ? null : deadline;
+}
+
+function getReminderLabel(task, deadline, now) {
+  const remaining = deadline.getTime() - now.getTime();
+  if (remaining <= 0) return null;
+
+  const todayKey = toLocalDateKey(now);
+  const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+  const tomorrowKey = toLocalDateKey(tomorrow);
+
+  if (remaining <= REMINDER_WINDOWS[0].ms) return REMINDER_WINDOWS[0].label;
+  if (remaining <= REMINDER_WINDOWS[1].ms) return REMINDER_WINDOWS[1].label;
+  if (remaining <= REMINDER_WINDOWS[2].ms) {
+    return task.deadline === todayKey ? 'is due today' : REMINDER_WINDOWS[2].label;
+  }
+  if (task.deadline === tomorrowKey) return 'is due tomorrow';
+  if (task.deadline === todayKey) return 'is due today';
+  return null;
+}
+
+function readReminderFlag(key) {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function writeReminderFlag(key, value) {
+  try {
+    localStorage.setItem(key, value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function removeReminderFlag(key) {
+  try {
+    localStorage.removeItem(key);
+  } catch {
+    // Storage may be unavailable; delivery should still be attempted.
+  }
+}
+
+let notificationAudioContext = null;
+let lastNotificationSoundAt = 0;
+
+function canUseDesktopNotifications() {
+  return typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted';
+}
+
+function unlockNotificationAudio() {
+  if (typeof window === 'undefined') return;
+  const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+  if (!AudioContextClass) return;
+  try {
+    if (!notificationAudioContext) notificationAudioContext = new AudioContextClass();
+    if (notificationAudioContext.state === 'suspended') {
+      notificationAudioContext.resume().catch(() => {});
+    }
+  } catch (error) {
+    console.warn('[NoticeX] Notification audio could not be unlocked.', error);
+  }
+}
+
+function playNotificationSound() {
+  if (typeof window === 'undefined') return;
+  const nowMs = Date.now();
+  if (nowMs - lastNotificationSoundAt < 1200) return;
+  lastNotificationSoundAt = nowMs;
+
+  const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+  if (!AudioContextClass) return;
+
+  try {
+    if (!notificationAudioContext) notificationAudioContext = new AudioContextClass();
+    const context = notificationAudioContext;
+    if (context.state === 'suspended') {
+      context.resume().catch(() => {});
+    }
+
+    const startAt = context.currentTime + 0.01;
+    const notes = [
+      { frequency: 880, offset: 0, duration: 0.12, volume: 0.14 },
+      { frequency: 1174.66, offset: 0.14, duration: 0.16, volume: 0.11 },
+    ];
+
+    notes.forEach((note) => {
+      const oscillator = context.createOscillator();
+      const gain = context.createGain();
+      oscillator.type = 'sine';
+      oscillator.frequency.setValueAtTime(note.frequency, startAt + note.offset);
+      gain.gain.setValueAtTime(0.0001, startAt + note.offset);
+      gain.gain.exponentialRampToValueAtTime(note.volume, startAt + note.offset + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0001, startAt + note.offset + note.duration);
+      oscillator.connect(gain);
+      gain.connect(context.destination);
+      oscillator.start(startAt + note.offset);
+      oscillator.stop(startAt + note.offset + note.duration + 0.03);
+    });
+  } catch (error) {
+    console.warn('[NoticeX] Notification sound could not be played.', error);
+  }
+}
+
+function urlBase64ToUint8Array(base64String) {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const rawData = window.atob(base64);
+  const output = new Uint8Array(rawData.length);
+  for (let index = 0; index < rawData.length; index += 1) {
+    output[index] = rawData.charCodeAt(index);
+  }
+  return output;
+}
+
+async function showDesktopNotification(title, body, tag) {
+  const options = {
+    body,
+    icon: '/favicon.svg',
+    badge: '/favicon.svg',
+    tag,
+    renotify: false,
+  };
+
+  if ('serviceWorker' in navigator) {
+    try {
+      const registration = await navigator.serviceWorker.getRegistration();
+      if (registration?.showNotification) {
+        await registration.showNotification(title, options);
+        return true;
+      }
+    } catch (error) {
+      console.warn('[NoticeX] Service worker notification failed, using page notification.', error);
+    }
+  }
+
+  try {
+    const notification = new Notification(title, options);
+    notification.onclick = () => {
+      window.focus();
+      notification.close();
+    };
+    return true;
+  } catch (error) {
+    console.error('[NoticeX] Desktop notification could not be displayed.', error);
+    return false;
+  }
+}
+
 function App() {
   const [page, setPage] = useState('dashboard');
   const [notices, setNotices] = useState([]);
@@ -87,57 +254,316 @@ function App() {
     if (typeof window === 'undefined' || !('Notification' in window)) return 'unsupported';
     return Notification.permission;
   });
+  const [reminderError, setReminderError] = useState('');
+  const [reminderBanner, setReminderBanner] = useState(null);
+  const [pushStatus, setPushStatus] = useState('idle');
+  const knownNoticeIdsRef = useRef(null);
+  const pushSetupRef = useRef(false);
 
-  useEffect(() => { loadNotices(); loadNoticeChanges(); }, []);
+  useEffect(() => {
+    if (!reminderBanner) return undefined;
+    const timer = window.setTimeout(() => setReminderBanner(null), 12000);
+    return () => window.clearTimeout(timer);
+  }, [reminderBanner]);
+
+  useEffect(() => {
+    const unlock = () => unlockNotificationAudio();
+    window.addEventListener('pointerdown', unlock, { once: true, capture: true });
+    window.addEventListener('keydown', unlock, { once: true, capture: true });
+    return () => {
+      window.removeEventListener('pointerdown', unlock, { capture: true });
+      window.removeEventListener('keydown', unlock, { capture: true });
+    };
+  }, []);
+
+  function showInAppReminder(title, body) {
+    setReminderBanner({ title, body, id: Date.now() });
+    playNotificationSound();
+  }
+
+  useEffect(() => { loadNotices(); loadNoticeChanges(); loadBackendTasks(); }, []);
   useEffect(() => {
     try { localStorage.setItem('noticex_tasks', JSON.stringify(tasks)); }
     catch (error) { console.error('Could not save tasks:', error); }
   }, [tasks]);
 
+  async function loadBackendTasks() {
+    try {
+      const response = await fetch(`${API_URL}/tasks`);
+      if (!response.ok) return;
+      const data = await response.json();
+      if (Array.isArray(data) && data.length > 0) {
+        setTasks((prevLocal) => {
+          // Merge backend tasks with local tasks, preferring backend AI tasks
+          const existingIds = new Set(prevLocal.map((t) => String(t.id)));
+          const backendMapped = data.map((t) => ({
+            id: String(t.id),
+            title: t.task_name,
+            subject: t.category || 'Academic',
+            deadline: t.due_date ? String(t.due_date).slice(0, 10) : '',
+            deadlineAt: t.due_date ? String(t.due_date).replace(' ', 'T') : '',
+            priority: t.priority === 'Urgent' ? 'High' : t.priority === 'Important' ? 'Medium' : 'Low',
+            description: t.required_documents?.length ? `Required: ${t.required_documents.join(', ')}` : '',
+            status: t.status || 'Pending',
+            sourceNoticeTitle: t.group_name || 'College Notice',
+            createdAt: t.created_at || new Date().toISOString(),
+          }));
+
+          const merged = [...backendMapped];
+          for (const local of prevLocal) {
+            if (!backendMapped.some((b) => b.title.toLowerCase() === local.title.toLowerCase())) {
+              merged.push(local);
+            }
+          }
+          return merged;
+        });
+      }
+    } catch {
+      // Backend tasks optional if offline
+    }
+  }
+
+  async function ensurePushSubscription() {
+    if (pushSetupRef.current) return false;
+    if (typeof window === 'undefined' || !('serviceWorker' in navigator) || !('PushManager' in window)) {
+      setPushStatus('unsupported');
+      return false;
+    }
+    if (!canUseDesktopNotifications()) {
+      setPushStatus('permission-required');
+      return false;
+    }
+
+    pushSetupRef.current = true;
+    setPushStatus('checking');
+    try {
+      const registration = await Promise.race([
+        navigator.serviceWorker.ready,
+        new Promise((_, reject) => {
+          window.setTimeout(() => reject(new Error('Service worker is not ready.')), 8000);
+        }),
+      ]);
+
+      let subscription = await registration.pushManager.getSubscription();
+      const keyResponse = await fetch(`${API_URL}/api/push/public-key`);
+      if (!keyResponse.ok) throw new Error('Push public-key endpoint is unavailable.');
+      const keyData = await keyResponse.json();
+      const publicKey = keyData.publicKey || keyData.public_key;
+      if (!publicKey) throw new Error('Push public key is missing.');
+
+      const applicationServerKey = urlBase64ToUint8Array(publicKey);
+      const currentKey = subscription?.options?.applicationServerKey
+        ? new Uint8Array(subscription.options.applicationServerKey)
+        : null;
+      const keyMatches = !currentKey || (
+        currentKey.length === applicationServerKey.length
+        && currentKey.every((value, index) => value === applicationServerKey[index])
+      );
+
+      if (subscription && !keyMatches) {
+        await subscription.unsubscribe();
+        subscription = null;
+      }
+
+      if (!subscription) {
+        subscription = await registration.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey,
+        });
+      }
+
+      const saveResponse = await fetch(`${API_URL}/api/push/subscribe`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ subscription: subscription.toJSON() }),
+      });
+      if (!saveResponse.ok) throw new Error('Could not save the push subscription.');
+
+      setPushStatus('subscribed');
+      return true;
+    } catch (error) {
+      console.warn('[NoticeX] Background notifications are unavailable.', error);
+      setPushStatus('error');
+      return false;
+    } finally {
+      pushSetupRef.current = false;
+    }
+  }
+
   async function enableReminders() {
-    if (!('Notification' in window)) {
+    if (typeof window === 'undefined' || !('Notification' in window)) {
+      alert('Desktop notifications are not supported on this browser.');
       setReminderStatus('unsupported');
       return;
     }
     try {
       const permission = await Notification.requestPermission();
       setReminderStatus(permission);
-      if (permission === 'granted') checkTaskReminders(tasks, true);
-    } catch {
+      if (permission === 'granted') {
+        setReminderError('');
+        showInAppReminder(
+          'NoticeX: Reminders enabled',
+          'In-app reminders are active. Desktop toasts also require Windows notifications to be enabled.'
+        );
+        const shown = await showDesktopNotification(
+          'NoticeX: Reminders enabled',
+          'You will now receive notifications for approaching college deadlines while NoticeX is open.',
+          'noticex-reminders-enabled'
+        );
+        if (!shown) {
+          setReminderError('Permission was granted, but the desktop notification failed. In-app reminders will still appear while NoticeX is open.');
+        }
+        await ensurePushSubscription();
+        checkTaskReminders(tasks);
+      } else if (permission === 'denied') {
+        alert('Notification permission was denied. Allow notifications for this site in your browser settings to enable reminders.');
+      } else {
+        alert('Notification permission was not granted. You can enable it later with the Enable reminders button.');
+      }
+    } catch (e) {
+      console.error(e);
       setReminderStatus('denied');
+      setReminderError('NoticeX could not request notification permission. Check your browser settings and try again.');
     }
   }
 
-  function checkTaskReminders(currentTasks, sendNow = false) {
-    if (!('Notification' in window) || Notification.permission !== 'granted') return;
+  async function testReminder() {
+    const title = 'NoticeX test reminder';
+    const body = 'This is how a deadline reminder will appear while NoticeX is open.';
+    showInAppReminder(title, body);
+
+    if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted') {
+      const shown = await showDesktopNotification(title, body, `noticex-test-${Date.now()}`);
+      setReminderError(
+        shown
+          ? 'In-app reminder shown. If you did not see a Windows toast, Windows notifications or Focus Assist are blocking it.'
+          : 'In-app reminder shown. The desktop notification failed; check your browser and Windows notification settings.'
+      );
+    } else {
+      setReminderError('In-app reminder shown. Desktop toast permission is not currently available; use Enable reminders and check Windows notification settings.');
+    }
+  }
+
+  function checkTaskReminders(currentTasks) {
     const now = new Date();
-    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    const tomorrow = new Date(today);
-    tomorrow.setDate(tomorrow.getDate() + 1);
-    const toISODate = (date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
-    const todayKey = toISODate(today);
-    const tomorrowKey = toISODate(tomorrow);
+    let delivered = 0;
+    const canDesktopNotify = typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted';
+
     currentTasks.forEach((task) => {
-      if (!task.deadline || task.status === 'Completed') return;
-      if (task.deadline !== todayKey && task.deadline !== tomorrowKey) return;
-      const reminderKey = `noticex_reminder_${task.id}_${task.deadline}`;
-      if (localStorage.getItem(reminderKey)) return;
-      const when = task.deadline === todayKey ? 'is due today' : 'is due tomorrow';
-      new Notification('NoticeX deadline reminder', {
-        body: `${task.title} ${when}. Open NoticeX to review your task.`,
-        tag: reminderKey,
-      });
-      localStorage.setItem(reminderKey, 'sent');
+      if (!task || !task.deadline || task.status === 'Completed') return;
+
+      const deadline = getTaskDeadline(task);
+      if (!deadline) return;
+      const label = getReminderLabel(task, deadline, now);
+      if (!label) return;
+
+      const reminderStamp = task.deadlineAt || task.deadline;
+      const reminderKey = `${REMINDER_PREFIX}${task.id}_${reminderStamp}`;
+      if (readReminderFlag(reminderKey)) return;
+
+      // Reserve the key before delivery so React StrictMode or a second tab
+      // cannot send the same reminder twice.
+      writeReminderFlag(reminderKey, JSON.stringify({ sentAt: new Date().toISOString(), label }));
+      delivered += 1;
+
+      const title = 'NoticeX deadline reminder';
+      const body = `${task.title} ${label}. Open NoticeX to review your task.`;
+      showInAppReminder(title, body);
+
+      if (canDesktopNotify) {
+        showDesktopNotification(title, body, reminderKey).then((shown) => {
+          if (shown) return;
+          setReminderError('The in-app reminder appeared, but the desktop notification failed. Check your browser and Windows notification settings.');
+        });
+      }
     });
+
+    return delivered;
   }
 
   useEffect(() => {
-    if (reminderStatus !== 'granted') return undefined;
     const check = () => checkTaskReminders(tasks);
     check();
     const intervalId = window.setInterval(check, 60 * 1000);
     return () => window.clearInterval(intervalId);
-  }, [tasks, reminderStatus]);
+  }, [tasks]);
+
+  useEffect(() => {
+    const syncPermission = () => {
+      if (!('Notification' in window)) {
+        setReminderStatus('unsupported');
+        return;
+      }
+      const permission = Notification.permission;
+      setReminderStatus(permission);
+      if (permission === 'granted' && document.visibilityState === 'visible') {
+        ensurePushSubscription();
+      }
+    };
+
+    syncPermission();
+    window.addEventListener('focus', syncPermission);
+    window.addEventListener('online', syncPermission);
+    document.addEventListener('visibilitychange', syncPermission);
+    return () => {
+      window.removeEventListener('focus', syncPermission);
+      window.removeEventListener('online', syncPermission);
+      document.removeEventListener('visibilitychange', syncPermission);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (reminderStatus === 'granted') {
+      ensurePushSubscription();
+    } else if (reminderStatus === 'denied') {
+      setPushStatus('blocked');
+    } else if (reminderStatus === 'unsupported') {
+      setPushStatus('unsupported');
+    } else {
+      setPushStatus('permission-required');
+    }
+  }, [reminderStatus]);
+
+  useEffect(() => {
+    if (!('serviceWorker' in navigator)) return undefined;
+
+    const handleMessage = (event) => {
+      const message = event.data;
+      if (message?.type !== 'noticex-push') return;
+      const payload = message.payload || {};
+      if (payload.noticeId && knownNoticeIdsRef.current) {
+        knownNoticeIdsRef.current.add(String(payload.noticeId));
+      }
+      showInAppReminder(
+        payload.title || 'New message in NoticeX',
+        payload.body || 'A new notice or update was received.'
+      );
+      loadNotices();
+      loadNoticeChanges();
+      loadBackendTasks();
+    };
+
+    navigator.serviceWorker.addEventListener('message', handleMessage);
+    return () => navigator.serviceWorker.removeEventListener('message', handleMessage);
+  }, []);
+
+  useEffect(() => {
+    const refresh = () => {
+      loadNotices();
+      loadNoticeChanges();
+      loadBackendTasks();
+    };
+    const intervalId = window.setInterval(refresh, 60 * 1000);
+    const refreshWhenVisible = () => {
+      if (!document.hidden) refresh();
+    };
+
+    document.addEventListener('visibilitychange', refreshWhenVisible);
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', refreshWhenVisible);
+    };
+  }, []);
 
   async function loadNoticeChanges() {
     try {
@@ -155,7 +581,36 @@ function App() {
       const response = await fetch(`${API_URL}/api/notices`);
       if (!response.ok) throw new Error('Could not load notices');
       const data = await response.json();
-      setNotices(Array.isArray(data) ? data : data.notices || []);
+      const nextNotices = Array.isArray(data) ? data : data.notices || [];
+      const knownIds = knownNoticeIdsRef.current;
+
+      if (knownIds === null) {
+        // First load: remember existing notices without notifying for all of them.
+        knownNoticeIdsRef.current = new Set(nextNotices.map((notice) => String(notice.id)));
+      } else {
+        const newNotices = nextNotices.filter((notice) => !knownIds.has(String(notice.id)));
+        if (newNotices.length > 0) {
+          newNotices.forEach((notice) => knownIds.add(String(notice.id)));
+          const latest = newNotices[0];
+          const title = newNotices.length === 1
+            ? (latest.source_group ? `New message from ${latest.source_group}` : 'New NoticeX notice')
+            : `${newNotices.length} new messages in NoticeX`;
+          const body = newNotices.length === 1
+            ? `${latest.title || 'A new notice'}${latest.sender_name ? ` • ${latest.sender_name}` : ''} was added to NoticeX.`
+            : `The latest is "${latest.title || 'a new notice'}".`;
+
+          showInAppReminder(title, body);
+          if (canUseDesktopNotifications()) {
+            showDesktopNotification(
+              title,
+              body,
+              `noticex-notice-${latest.id}`
+            ).catch(() => {});
+          }
+        }
+      }
+
+      setNotices(nextNotices);
       setBackendStatus('connected');
       setNoticeError('');
     } catch {
@@ -224,6 +679,7 @@ function App() {
         task.sourceNoticeTitle && normalizeTitle(task.sourceNoticeTitle) === savedTitleKey && task.deadline !== newDeadline
       ).length : 0;
 
+      if (knownNoticeIdsRef.current) knownNoticeIdsRef.current.add(String(savedNotice.id));
       setNotices((old) => [savedNotice, ...old.filter((notice) => notice.id !== savedNotice.id)]);
       if (newDeadline && linkedTasksToUpdate > 0) {
         setTasks((old) => old.map((task) =>
@@ -380,10 +836,38 @@ function App() {
       <main className="main-area">
         <header className="topbar">
           <div className="breadcrumbs"><span>NoticeX</span><span className="crumb-slash">/</span><strong>{NAV_ITEMS.find((item) => item.id === page)?.label || 'Dashboard'}</strong></div>
-          <div className="topbar-actions"><span className="today-label">{new Date().toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' })}</span><button className="icon-action" title="Refresh notices" onClick={() => { loadNotices(); loadNoticeChanges(); }}>↻</button><div className="profile-avatar">S</div></div>
+          <div className="topbar-actions"><span className="today-label">{new Date().toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' })}</span><button className="icon-action" title="Refresh notices" onClick={() => { loadNotices(); loadNoticeChanges(); loadBackendTasks(); }}>↻</button><div className="profile-avatar">S</div></div>
         </header>
 
+        {reminderBanner && (
+          <div className="reminder-toast" role="status" aria-live="polite">
+            <span className="reminder-toast-icon" aria-hidden="true">🔔</span>
+            <div className="reminder-toast-copy">
+              <strong>{reminderBanner.title}</strong>
+              <p>{reminderBanner.body}</p>
+            </div>
+            <button type="button" className="reminder-toast-close" onClick={() => setReminderBanner(null)} aria-label="Dismiss reminder">×</button>
+          </div>
+        )}
+
         <div className="page-content">
+          {['permission-required', 'blocked', 'error'].includes(pushStatus) && (
+            <div className={`push-alert ${pushStatus}`} role="status">
+              <div className="push-alert-copy">
+                <strong>{pushStatus === 'blocked' ? 'Background alerts are blocked' : pushStatus === 'error' ? 'Background alerts need attention' : 'Background alerts are off'}</strong>
+                <span>
+                  {pushStatus === 'blocked'
+                    ? 'Allow notifications for NoticeX in Chrome site settings, then reload this page.'
+                    : pushStatus === 'error'
+                      ? 'NoticeX could not save the background subscription. Click below to retry.'
+                      : 'Enable them once to get a notification with sound when the NoticeX tab is closed.'}
+                </span>
+              </div>
+              <button type="button" onClick={enableReminders}>
+                {pushStatus === 'blocked' ? 'Check browser permission' : 'Enable background notifications'}
+              </button>
+            </div>
+          )}
           {page === 'dashboard' && <>
             <section className="welcome-hero">
               <div className="hero-content"><span className="eyebrow"><span className="eyebrow-dot" /> YOUR CAMPUS, IN THE LOOP</span>
@@ -471,8 +955,12 @@ function App() {
           </>}
 
           {page === 'tasks' && <>
-            <section className="page-intro"><div><span className="section-kicker">YOUR STUDENT PORTAL</span><h1>My tasks</h1><p>Keep track of assignments, deadlines, and college work.</p></div><button className="button-primary" type="button" onClick={enableReminders}>{reminderStatus === 'granted' ? '✓ Reminders enabled' : reminderStatus === 'unsupported' ? 'Reminders unavailable' : '♧ Enable reminders'}</button></section>
-            <p className="analysis-footnote">{reminderStatus === 'granted' ? 'Browser reminders are enabled. NoticeX checks for tasks due today or tomorrow while this site is open.' : reminderStatus === 'denied' ? 'Notifications are blocked in your browser. Allow notifications for this site in browser settings to enable reminders.' : reminderStatus === 'unsupported' ? 'This browser does not support desktop notifications.' : 'Enable browser notifications to get reminders for tasks due today or tomorrow. Keep NoticeX open for automatic checks.'}</p>
+            <section className="page-intro"><div><span className="section-kicker">YOUR STUDENT PORTAL</span><h1>My tasks</h1><p>Keep track of assignments, deadlines, and college work.</p></div><button className="button-ghost" type="button" onClick={testReminder}>Test reminder</button><button className="button-primary" type="button" onClick={enableReminders}>{reminderStatus === 'granted' ? '✓ Reminders enabled' : reminderStatus === 'unsupported' ? 'Reminders unavailable' : '♧ Enable reminders'}</button></section>
+            <p className="analysis-footnote">
+            {reminderStatus === 'granted' ? 'In-app reminders are active while NoticeX is open. Windows toasts also require browser notifications to be allowed in Windows settings.' : reminderStatus === 'denied' ? 'Notifications are blocked in your browser. In-app reminders still appear here while NoticeX is open; allow notifications for Windows toasts.' : reminderStatus === 'unsupported' ? 'This browser does not support desktop notifications. In-app reminders still appear here while NoticeX is open.' : 'In-app reminders appear while NoticeX is open. Click Enable reminders to also request Windows toast notifications.'}
+            {pushStatus === 'subscribed' ? ' Background notifications are active.' : pushStatus === 'checking' ? ' Setting up background notifications...' : pushStatus === 'permission-required' ? ' Enable reminders to activate background notifications.' : pushStatus === 'blocked' ? ' Background notifications are blocked by browser permission.' : pushStatus === 'unsupported' ? ' This browser does not support background notifications.' : pushStatus === 'error' ? ' Background notification setup failed; click Enable reminders to retry.' : ''}
+            {reminderError ? ` ${reminderError}` : ''}
+          </p>
             <section className="task-stats-grid"><article className="task-stat-card"><span>Total tasks</span><strong>{tasks.length}</strong></article><article className="task-stat-card"><span>Pending</span><strong>{pendingTasks.length}</strong></article><article className="task-stat-card warning"><span>Overdue</span><strong>{overdueTasks.length}</strong></article><article className="task-stat-card success"><span>Completed</span><strong>{completedTasks.length}</strong></article></section>
             <div className="tasks-layout"><section className="panel task-form-panel"><div className="section-heading"><div><span className="section-kicker">PLAN YOUR WORK</span><h2>Add a task</h2><p>Set a deadline and priority to stay organized.</p></div></div>
               <form onSubmit={handleAddTask}><label className="field-label" htmlFor="task-title">Task title</label><input id="task-title" className="form-input" value={taskTitle} onChange={(event) => setTaskTitle(event.target.value)} placeholder="e.g. Submit Python assignment" required />

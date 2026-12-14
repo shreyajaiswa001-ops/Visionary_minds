@@ -1,0 +1,286 @@
+
+import React, { useEffect, useState, useRef } from "react";
+import { createRoot } from "react-dom/client";
+import {
+  Search,
+  Send,
+  Paperclip,
+  RefreshCw,
+  CheckCheck,
+  FileText,
+  MessageCircle
+} from "lucide-react";
+import "./styles.css";
+
+// Demo messenger backend (port 5001)
+const API = import.meta.env.VITE_API_BASE || "http://127.0.0.1:5001";
+
+const groups = [
+  ["AI & DS - Class Group", "AD", "mint"],
+  ["Scholarship Updates", "SU", "purple"],
+  ["Assignments", "AS", "orange"],
+  ["Exam Cell", "EC", "blue"]
+];
+
+const seed = groups.map((g, i) => ({
+  id: "seed" + i,
+  group_name: g[0],
+  sender: i === 3 ? "Exam Cell" : "Prof. Sharma",
+  message: [
+    "Welcome to the AI & DS class group. Please check notices regularly.",
+    "Students must submit scholarship applications by 30 October 2026.",
+    "Submit your assignment by 28 October 2026.",
+    "The examination timetable will be shared soon."
+  ][i],
+  received_time: new Date().toISOString()
+}));
+
+function App() {
+  const [active, setActive] = useState(groups[0][0]);
+  const [messages, setMessages] = useState(seed);
+  const [text, setText] = useState("");
+  const [search, setSearch] = useState("");
+  const [sender, setSender] = useState("Student");
+  const [connected, setConnected] = useState(false);
+  const [notice, setNotice] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const messagesRef = useRef(null);
+
+  async function load() {
+    // Load from demo backend (5001)
+    try {
+      const messageResponse = await fetch(API + "/messages");
+      if (!messageResponse.ok) throw new Error("load failed");
+      const loadedMessages = await messageResponse.json();
+      setMessages(loadedMessages.length ? loadedMessages : seed);
+      setConnected(true);
+    } catch {
+      setConnected(false);
+    }
+  }
+
+  useEffect(() => { load(); }, []);
+
+  const shown = messages.filter(
+    (m) =>
+      m.group_name === active &&
+      (!search ||
+        `${m.sender} ${m.message}`
+          .toLowerCase()
+          .includes(search.toLowerCase()))
+  );
+
+  // Auto-scroll to latest message
+  useEffect(() => {
+    const container = messagesRef.current;
+    if (container) container.scrollTop = container.scrollHeight;
+  }, [shown.length, active]);
+
+  async function send(e) {
+    e.preventDefault();
+    if (!text.trim()) return;
+
+    const messageText = text.trim();
+    const messageData = { group_name: active, sender, message: messageText };
+    setText("");
+
+    try {
+      const response = await fetch(API + "/messages", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(messageData)
+      });
+      if (!response.ok) throw new Error("Message could not be saved");
+      const savedMessage = await response.json();
+      setMessages((prev) => [...prev, savedMessage]);
+      setConnected(true);
+      setNotice("Message sent. AI processing in background…");
+      setTimeout(() => setNotice(""), 2500);
+    } catch {
+      setMessages((prev) => [
+        ...prev,
+        { ...messageData, id: Date.now(), received_time: new Date().toISOString() }
+      ]);
+      setNotice("Backend unavailable. Message is local only.");
+    }
+  }
+
+  async function upload(e) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    const form = new FormData();
+    form.append("file", file);
+    form.append("group_name", active);
+    form.append("sender", sender);
+    setBusy(true);
+
+    try {
+      const response = await fetch(API + "/upload", { method: "POST", body: form });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || "Upload failed");
+      setMessages((prev) => [...prev, data.message]);
+      setNotice("File uploaded. AI is extracting notice content…");
+      setTimeout(() => setNotice(""), 3000);
+    } catch (error) {
+      setNotice("Upload failed: " + error.message);
+    } finally {
+      setBusy(false);
+      e.target.value = "";
+    }
+  }
+
+  const time = (value) => {
+    const date = new Date(value);
+    return isNaN(date) ? "" : date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  };
+
+  const activeGroup = groups.find((g) => g[0] === active);
+
+  return (
+    <div className="shell">
+      {/* ── Sidebar ── */}
+      <aside className="sidebar">
+        <div className="brand">
+          <div className="logo">N<span>.</span></div>
+          <div>
+            <b>NoticeX</b>
+            <small>DEMO MESSENGER</small>
+          </div>
+        </div>
+
+        <div className={"connection " + (connected ? "online" : "offline")}>
+          <i />
+          {connected ? "Demo backend connected" : "Offline preview mode"}
+        </div>
+
+        <label className="section-label">
+          MESSAGES <span>{groups.length}</span>
+        </label>
+
+        {groups.map(([name, initial, color]) => (
+          <button
+            key={name}
+            className={"group " + (active === name ? "active" : "")}
+            onClick={() => { setActive(name); setSearch(""); }}
+          >
+            <span className={"avatar " + color}>{initial}</span>
+            <span className="group-name">
+              <b>{name}</b>
+              <small>College notices and updates</small>
+            </span>
+          </button>
+        ))}
+
+        <div className="sidebar-bottom">
+          <label className="section-label">DEMO CONTROLS</label>
+          <small>Send messages as</small>
+          <select value={sender} onChange={(e) => setSender(e.target.value)}>
+            <option>Student</option>
+            <option>Prof. Sharma</option>
+            <option>Prof. Patil</option>
+            <option>Exam Cell</option>
+          </select>
+          <p>Fictional demo only. Not connected to a real WhatsApp account.</p>
+        </div>
+      </aside>
+
+      {/* ── Chat ── */}
+      <main className="chat">
+        <header>
+          <span className={"avatar " + (activeGroup?.[2] || "mint")}>
+            {activeGroup?.[1]}
+          </span>
+          <div className="chat-title">
+            <b>{active}</b>
+            <small>● Demo group · {shown.length} messages</small>
+          </div>
+          <label className="search">
+            <Search size={16} />
+            <input
+              placeholder="Search messages"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
+          </label>
+          <button className="refresh" onClick={load} title="Refresh">
+            <RefreshCw size={17} />
+          </button>
+        </header>
+
+        {notice && (
+          <button className="notice" onClick={() => setNotice("")}>
+            {notice} ×
+          </button>
+        )}
+
+        {/* Independently scrollable message area */}
+        <section className="messages" ref={messagesRef}>
+          <div className="divider">DEMO CONVERSATION</div>
+
+          {shown.map((message, index) => (
+            <div
+              className={"msg " + (message.sender === sender ? "mine" : "")}
+              key={message.id || index}
+            >
+              {message.sender !== sender && (
+                <span className="sender-icon">{message.sender?.[0] || "?"}</span>
+              )}
+              <div className="bubble">
+                <strong>{message.sender}</strong>
+                <p>{message.message}</p>
+                {message.attachment_name && (
+                  <a
+                    href={`${API}/uploads/${message.attachment_name}`}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    <FileText size={15} />
+                    {message.attachment_name}
+                  </a>
+                )}
+                <small>
+                  {time(message.received_time)}
+                  {message.sender === sender && <CheckCheck size={13} />}
+                </small>
+              </div>
+            </div>
+          ))}
+
+          {!shown.length && (
+            <div className="empty">
+              <MessageCircle />
+              <b>No messages found</b>
+              <span>Try another search or send a message.</span>
+            </div>
+          )}
+        </section>
+
+        <form className="composer" onSubmit={send}>
+          <label className="attach" title="Attach PDF, image or text">
+            <Paperclip />
+            <input
+              type="file"
+              accept=".pdf,.png,.jpg,.jpeg,.txt"
+              hidden
+              onChange={upload}
+              disabled={busy}
+            />
+          </label>
+          <input
+            className="message-input"
+            placeholder="Write a demo message or paste a notice…"
+            value={text}
+            onChange={(e) => setText(e.target.value)}
+          />
+          <button className="send" disabled={!text.trim()}>
+            <Send size={16} /> Send
+          </button>
+        </form>
+      </main>
+    </div>
+  );
+}
+
+createRoot(document.getElementById("root")).render(<App />);

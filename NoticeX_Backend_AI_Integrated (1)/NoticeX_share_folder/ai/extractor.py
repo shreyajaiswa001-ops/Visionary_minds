@@ -240,6 +240,19 @@ class NoticeExtractor:
         if re.search(r"scholarship", text, re.IGNORECASE) and re.search(r"document|certificate|form|apply", text, re.IGNORECASE):
             return "Submit Scholarship Documents"
 
+        # Events, Hackathons, Workshops, Webinars, Fests
+        event_match = re.search(r"\b(Hackathon|Workshop|Seminar|Webinar|Guest Lecture|Tech Fest|Conference|Competition|Placement Drive|Campus Drive|Annual Day|Sports Meet|Cultural Fest)\b", text, re.IGNORECASE)
+        if event_match:
+            ev_name = event_match.group(0).title()
+            # Try to grab the event prefix or topic e.g. "AI Hackathon", "Robotics Workshop"
+            prefix_match = re.search(rf"\b([A-Za-z0-9\s&]{{2,25}})?\s*{re.escape(ev_name)}\b", text, re.IGNORECASE)
+            full_ev = prefix_match.group(0).strip().title() if prefix_match else ev_name
+            return f"Attend {full_ev}"
+
+        # Placements and Internships
+        if re.search(r"\b(interview|placement|recruitment|internship|aptitude test|job drive)\b", text, re.IGNORECASE):
+            return "Placement / Internship Drive"
+
         return ""
 
     def _parse_deadline(self, text: str, ref_time: datetime) -> Optional[str]:
@@ -315,11 +328,15 @@ class NoticeExtractor:
 
     def _extract_location(self, text: str) -> Optional[str]:
         """
-        Extracts venue or location.
+        Extracts venue or location (e.g. Auditorium, Lab 2, Room 304, Seminar Hall, Campus Ground).
         """
-        match = re.search(r"\b(?:in|at|venue:?)\s*(Lab\s*\d+|Room\s*\d+|Auditorium|Hall\s*[A-Za-z0-9]+|Online|Google Meet|Library|Seminar Hall|Exam Cell|Office)\b", text, re.IGNORECASE)
+        match = re.search(r"\b(?:in|at|venue:?|location:?)\s*([A-Za-z0-9\s-]{2,25}?(?:Lab\s*\d+|Room\s*\d+|Auditorium|Hall\s*[A-Za-z0-9]+|Online|Google Meet|Zoom|Teams|Library|Seminar Hall|Exam Cell|Office|Ground|Campus|Conference Hall))\b", text, re.IGNORECASE)
         if match:
             return match.group(1).strip()
+        # Direct pattern match for venue keywords
+        direct_match = re.search(r"\b(Auditorium|Seminar Hall|Conference Room|Main Hall|Ground|Lab\s*\d+|Room\s*\d+|Exam Cell)\b", text, re.IGNORECASE)
+        if direct_match:
+            return direct_match.group(1).strip()
         return None
 
     def _extract_required_documents(self, text: str) -> List[str]:
@@ -346,9 +363,13 @@ class NoticeExtractor:
         return list(dict.fromkeys(docs))  # Deduplicate
 
     def _categorize(self, lower: str) -> str:
-        if any(w in lower for w in ["assignment", "project", "practical", "lab"]):
+        if any(w in lower for w in ["hackathon", "workshop", "seminar", "webinar", "event", "competition", "fest", "cultural", "sports"]):
+            return "Events"
+        if any(w in lower for w in ["placement", "interview", "internship", "job", "recruitment", "drive", "company"]):
+            return "Placements"
+        if any(w in lower for w in ["assignment", "project", "practical", "lab", "journal"]):
             return "Assignment"
-        if any(w in lower for w in ["exam", "examination", "timetable", "test", "viva"]):
+        if any(w in lower for w in ["exam", "examination", "timetable", "test", "viva", "hall ticket"]):
             return "Exam"
         if any(w in lower for w in ["fee", "payment", "challan", "receipt", "penalty"]):
             return "Fee"

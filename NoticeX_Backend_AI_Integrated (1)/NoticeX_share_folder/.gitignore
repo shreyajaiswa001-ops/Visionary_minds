@@ -16,5 +16,10 @@ uploads/
 .env
 .env.*
 
+# Web Push VAPID keys (generated locally)
+vapid_private.pem
+vapid_public.pem
+vapid_public_key.txt
+
 # Editor and temporary files
 .vscode/
